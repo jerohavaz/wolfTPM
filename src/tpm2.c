@@ -23,7 +23,12 @@
     #include <config.h>
 #endif
 
+#if defined(__linux__)
+#include <time.h>
+#endif
+
 #include <wolftpm/tpm2.h>
+#include <wolftpm/tpm2_metrics.h>
 #include <wolftpm/tpm2_packet.h>
 #include <wolftpm/tpm2_tis.h>
 #if defined(WOLFTPM_LINUX_DEV) || defined(WOLFTPM_LINUX_DEV_AUTODETECT)
@@ -482,18 +487,114 @@ static TPM_RC TPM2_SPDM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
  * session is active, otherwise over the raw transport. Once SPDM is active an
  * exchange failure is returned as-is and never falls back to a cleartext send,
  * so a forced SPDM failure cannot downgrade the link. */
+
+/* WOLFTPM_THESIS_TRANSPORT_METRICS
+ * Thesis-only transport-boundary instrumentation. The interval starts after a
+ * TPM command has been fully marshalled and immediately before wolfTPM hands
+ * it to the selected transport. It stops as soon as the raw TPM response is
+ * back, before TPM2_Packet_Parse() interprets the response header. */
+static TPM2TransportMetricCallback gTransportMetricCallback = NULL;
+static void* gTransportMetricUserCtx = NULL;
+static UINT64 gTransportMetricSequence = 0;
+
+static UINT64 TPM2_TransportNowNs(void)
+{
+#if defined(__linux__)
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
+        return ((UINT64)ts.tv_sec * 1000000000ULL) + (UINT64)ts.tv_nsec;
+    }
+#endif
+    return 0;
+}
+
+static UINT32 TPM2_ReadBe32(const BYTE* data)
+{
+    return ((UINT32)data[0] << 24) |
+           ((UINT32)data[1] << 16) |
+           ((UINT32)data[2] << 8) |
+           (UINT32)data[3];
+}
+
+void TPM2_SetTransportMetricCallback(
+    TPM2TransportMetricCallback callback,
+    void* userCtx)
+{
+    gTransportMetricCallback = callback;
+    gTransportMetricUserCtx = userCtx;
+}
+
+static void TPM2_EmitTransportMetric(
+    TPM2_Packet* packet,
+    TPM_CC commandCode,
+    UINT32 requestBytes,
+    UINT64 startNs,
+    TPM_RC transportRc)
+{
+    WOLFTPM2_TRANSPORT_METRIC metric;
+    UINT64 endNs;
+
+    if (gTransportMetricCallback == NULL)
+        return;
+
+    XMEMSET(&metric, 0, sizeof(metric));
+
+    endNs = TPM2_TransportNowNs();
+    metric.sequence = ++gTransportMetricSequence;
+    metric.commandCode = commandCode;
+    metric.requestBytes = requestBytes;
+    metric.roundTripNs = endNs >= startNs ? endNs - startNs : 0U;
+
+    /* packet->size is the receive-buffer capacity on the SWTPM transport
+     * (typically 4096), not the serialized TPM response length.  The TPM
+     * response header itself contains the authoritative responseSize field at
+     * bytes 2..5.  Read it here while the response is still completely raw,
+     * before TPM2_Packet_Parse() advances or interprets the packet. */
+    if (transportRc == TPM_RC_SUCCESS && packet != NULL &&
+        packet->size >= TPM2_HEADER_SIZE) {
+        UINT32 responseBytes = TPM2_ReadBe32(&packet->buf[2]);
+
+        if (responseBytes >= TPM2_HEADER_SIZE &&
+            responseBytes <= (UINT32)packet->size) {
+            metric.responseBytes = responseBytes;
+            metric.responseCode = (TPM_RC)TPM2_ReadBe32(&packet->buf[6]);
+        }
+    }
+
+    gTransportMetricCallback(&metric, gTransportMetricUserCtx);
+}
+
 static TPM_RC TPM2_DispatchCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 {
     TPM_RC rc;
+    TPM_CC commandCode = 0;
+    UINT32 requestBytes;
+    UINT64 transportStartNs;
+
+    if (ctx == NULL || packet == NULL)
+        return BAD_FUNC_ARG;
+
+    requestBytes = (UINT32)packet->pos;
+    if (requestBytes >= TPM2_HEADER_SIZE) {
+        commandCode = (TPM_CC)TPM2_ReadBe32(&packet->buf[6]);
+    }
+
+    transportStartNs = TPM2_TransportNowNs();
 
 #ifdef WOLFTPM_SPDM
     rc = TPM2_SPDM_SendCommand(ctx, packet);
-    if (rc >= 0)
+    if (rc >= 0) {
+        TPM2_EmitTransportMetric(packet, commandCode, requestBytes,
+            transportStartNs, rc);
         return rc; /* SPDM active: success or hard failure, no cleartext */
+    }
     /* rc < 0: SPDM not active, use normal transport */
 #endif
-    rc = (TPM_RC)INTERNAL_SEND_COMMAND(ctx, packet);
 
+    rc = (TPM_RC)INTERNAL_SEND_COMMAND(ctx, packet);
+    TPM2_EmitTransportMetric(packet, commandCode, requestBytes,
+        transportStartNs, rc);
     return rc;
 }
 
