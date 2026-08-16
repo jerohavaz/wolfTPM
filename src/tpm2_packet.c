@@ -656,7 +656,11 @@ void TPM2_Packet_AppendEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme)
         TPM2_Packet_AppendU16(packet, scheme->details.ecdaa.hashAlg);
         TPM2_Packet_AppendU16(packet, scheme->details.ecdaa.count);
     }
-    else if (scheme->scheme != TPM_ALG_NULL) {
+    else if (scheme->scheme != TPM_ALG_NULL
+#ifdef WOLFTPM_MLDSA
+        && scheme->scheme != TPM_ALG_MLDSA
+#endif
+        ) {
         TPM2_Packet_AppendU16(packet, scheme->details.any.hashAlg);
     }
 }
@@ -667,7 +671,11 @@ void TPM2_Packet_ParseEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme)
         TPM2_Packet_ParseU16(packet, &scheme->details.ecdaa.hashAlg);
         TPM2_Packet_ParseU16(packet, &scheme->details.ecdaa.count);
     }
-    else if (scheme->scheme != TPM_ALG_NULL) {
+    else if (scheme->scheme != TPM_ALG_NULL
+#ifdef WOLFTPM_MLDSA
+        && scheme->scheme != TPM_ALG_MLDSA
+#endif
+        ) {
         TPM2_Packet_ParseU16(packet, &scheme->details.any.hashAlg);
     }
 }

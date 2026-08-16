@@ -3920,6 +3920,29 @@ TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
         return TPM_RC_KEY;
     }
 
+#ifdef WOLFTPM_MLDSA
+    /* Pure ML-DSA signs the complete attestation message, not a caller-side
+     * digest. Its TPMT_SIGNATURE arm is sigAlg followed by a bare TPM2B. */
+    if (obj->pub.type == TPM_ALG_MLDSA && sigScheme == TPM_ALG_MLDSA) {
+        TPM2B_MLDSA_SIGNATURE signature;
+
+        XMEMSET(&signature, 0, sizeof(signature));
+        if (obj->privKeySize != MAX_MLDSA_PRIV_SEED_SIZE) {
+            return TPM_RC_KEY;
+        }
+        rc = FwSignMldsaMessage(&ctx->rng,
+            obj->pub.parameters.mldsaDetail.parameterSet,
+            obj->privKey, NULL, 0, attestBuf, attestSz, &signature);
+        if (rc == 0) {
+            TPM2_Packet_AppendU16(rsp, TPM_ALG_MLDSA);
+            TPM2_Packet_AppendU16(rsp, signature.size);
+            TPM2_Packet_AppendBytes(rsp, signature.buffer, signature.size);
+        }
+        TPM2_ForceZero(&signature, sizeof(signature));
+        return rc;
+    }
+#endif
+
     /* Resolve scheme/hash from key if NULL */
     FwResolveSignScheme(obj, &sigScheme, &sigHashAlg);
 

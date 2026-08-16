@@ -12499,7 +12499,12 @@ static TPM_RC FwParseAttestParams(TPM2_Packet* cmd, int cmdSize,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, sigScheme);
         *sigHashAlg = TPM_ALG_NULL;
-        if (*sigScheme != TPM_ALG_NULL)
+        /* Pure ML-DSA's TPMT_SIG_SCHEME arm contains no hash selector. */
+        if (*sigScheme != TPM_ALG_NULL
+#ifdef WOLFTPM_MLDSA
+            && *sigScheme != TPM_ALG_MLDSA
+#endif
+            )
             TPM2_Packet_ParseU16(cmd, sigHashAlg);
         /* TPMS_SCHEME_ECDAA carries an additional UINT16 count after
          * hashAlg per Part 2 Sec. 11.2.1.5. */
@@ -13470,7 +13475,11 @@ static TPM_RC FwCmd_ActivateCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         if (keyObj->pub.type != TPM_ALG_RSA &&
-            keyObj->pub.type != TPM_ALG_ECC) {
+            keyObj->pub.type != TPM_ALG_ECC
+#ifdef WOLFTPM_MLKEM
+            && keyObj->pub.type != TPM_ALG_MLKEM
+#endif
+            ) {
             rc = TPM_RC_KEY;
         }
     }
