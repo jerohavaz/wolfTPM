@@ -47,6 +47,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
+#include <stdlib.h>
 
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -67,6 +69,98 @@
  * a signal handler) and polled by the server loop. Using sig_atomic_t guarantees
  * POSIX-conformant atomic read/write from inside a signal handler. */
 static volatile sig_atomic_t g_stopRequested = 0;
+/* Raw fwTPM benchmark capture. Post-processing is intentionally left to
+ * external tooling (for example Python). No statistics or command-name
+ * mapping are performed in the simulator. */
+#define FWTPM_BENCH_MAX_RECORDS 10000U
+
+typedef struct {
+    unsigned long long sequence;
+    UINT32 commandCode;
+    UINT32 requestBytes;
+    UINT32 responseBytes;
+    UINT32 responseCode;
+    unsigned long long internalNs;
+} FWTPM_BENCH_RECORD;
+
+static FWTPM_BENCH_RECORD g_benchRecords[FWTPM_BENCH_MAX_RECORDS];
+static unsigned int g_benchCount = 0;
+static unsigned int g_benchDropped = 0;
+
+static unsigned long long FwBenchDiffNs(
+    const struct timespec* start,
+    const struct timespec* end)
+{
+    long long ns;
+
+    ns = ((long long)(end->tv_sec - start->tv_sec) * 1000000000LL) +
+         (long long)(end->tv_nsec - start->tv_nsec);
+
+    return (unsigned long long)ns;
+}
+
+static void FwBenchRecord(UINT32 commandCode, UINT32 requestBytes,
+    UINT32 responseBytes, UINT32 responseCode,
+    unsigned long long internalNs)
+{
+    FWTPM_BENCH_RECORD* record;
+
+    if (g_benchCount >= FWTPM_BENCH_MAX_RECORDS) {
+        g_benchDropped++;
+        return;
+    }
+
+    record = &g_benchRecords[g_benchCount];
+    record->sequence = (unsigned long long)g_benchCount + 1ULL;
+    record->commandCode = commandCode;
+    record->requestBytes = requestBytes;
+    record->responseBytes = responseBytes;
+    record->responseCode = responseCode;
+    record->internalNs = internalNs;
+    g_benchCount++;
+}
+
+static void FwBenchDump(void)
+{
+    const char* path;
+    FILE* file;
+    unsigned int i;
+
+    path = getenv("FWTPM_BENCH_FILE");
+    if (path == NULL || path[0] == '\0')
+        path = "fwtpm_internal.csv";
+
+    file = fopen(path, "w");
+    if (file == NULL) {
+        fprintf(stderr, "fwTPM: failed to write benchmark CSV: %s\n", path);
+        return;
+    }
+
+    fprintf(file,
+        "server_seq,command_code,request_bytes,response_bytes,"
+        "response_code,internal_ns\n");
+
+    for (i = 0; i < g_benchCount; i++) {
+        const FWTPM_BENCH_RECORD* record = &g_benchRecords[i];
+
+        fprintf(file, "%llu,0x%08x,%u,%u,0x%08x,%llu\n",
+            record->sequence,
+            record->commandCode,
+            record->requestBytes,
+            record->responseBytes,
+            record->responseCode,
+            record->internalNs);
+    }
+
+    fclose(file);
+
+    printf("fwTPM: benchmark CSV: %s (%u records)\n", path, g_benchCount);
+    if (g_benchDropped > 0) {
+        fprintf(stderr,
+            "fwTPM: benchmark buffer full, dropped %u records\n",
+            g_benchDropped);
+    }
+}
 
 void FWTPM_IO_RequestStop(void)
 {
@@ -321,6 +415,11 @@ static int DispatchAndRespond(FWTPM_CTX* ctx, UINT32 cmdSize, int locality,
     int procRc;
     UINT32 netVal;
     int dispatched = 0;
+    struct timespec benchStart;
+    struct timespec benchEnd;
+    unsigned long long benchInternalNs;
+    UINT32 benchCommandCode;
+    UINT32 benchResponseCode;
 #ifdef WOLFTPM_SPDM_RESPONDER
     UINT16 firstTag = (cmdSize >= 2) ? FwLoadU16BE(ctx->cmdBuf) : 0;
     int isSpdmFrame = (firstTag == 0x8101 || firstTag == 0x8201);
@@ -369,12 +468,32 @@ static int DispatchAndRespond(FWTPM_CTX* ctx, UINT32 cmdSize, int locality,
 #endif
 
     if (!dispatched) {
+        benchCommandCode = FwLoadU32BE(ctx->cmdBuf + 6);
+
+        clock_gettime(CLOCK_MONOTONIC, &benchStart);
+
         procRc = FWTPM_ProcessCommand(ctx, ctx->cmdBuf, (int)cmdSize,
             ctx->rspBuf, &rspSize, locality);
+
+        clock_gettime(CLOCK_MONOTONIC, &benchEnd);
+
+        benchInternalNs = FwBenchDiffNs(&benchStart, &benchEnd);
+
         if (procRc != TPM_RC_SUCCESS || rspSize == 0) {
             rspSize = BuildErrorResponse(ctx->rspBuf, TPM_ST_NO_SESSIONS,
                 TPM_RC_FAILURE);
         }
+
+        benchResponseCode = (rspSize >= TPM2_HEADER_SIZE)
+            ? FwLoadU32BE(ctx->rspBuf + 6)
+            : 0xffffffffU;
+
+        FwBenchRecord(
+            benchCommandCode,
+            cmdSize,
+            (UINT32)rspSize,
+            benchResponseCode,
+            benchInternalNs);
     }
 
     if (isSwtpm) {
@@ -779,6 +898,8 @@ int FWTPM_IO_ServerLoop(FWTPM_CTX* ctx)
 
     if (cmdFd != FWTPM_INVALID_FD)  CloseSocket(cmdFd);
     if (platFd != FWTPM_INVALID_FD) CloseSocket(platFd);
+
+    FwBenchDump();
 
     return rc;
 #endif /* !WOLFTPM_FWTPM_TIS */
